@@ -1,9 +1,9 @@
 [submodule "Planning"]
 	path = Planning
-	url = https://github.com/KAI-AutonomousDriving/Planning.git
+	url = https://github.com/TeamKAI-DL/Planning.git
 [submodule "Perception"]
 	path = Perception
-	url = https://github.com/KAI-AutonomousDriving/Perception.git
+	url = https://github.com/TeamKAI-DL/Perception.git
 [submodule "Control"]
 	path = Control
-	url = https://github.com/KAI-AutonomousDriving/Control.git
+	url = https://github.com/TeamKAI-DL/Control.git
