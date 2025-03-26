@@ -24,7 +24,11 @@ e.g.) Perception 폴더로 들어가서 main 하나만 있었는데 kgm 브랜�
 
 e.g.) Perception 폴더의 kgm 브랜치로 들어가면 여러 패키지가 있는데 어떤 패키지를 작업하든 git add, commit, push는 kgm 브랜치의 Perception 폴더에서 **자동으로** 일어남. 
 
+
 # 업데이트 
+**아래 코드블록 우상단 복사 버튼을 눌러 코드블록 전체를 복사한 후 터미널에 그대로 붙여넣고 실행하세요**
+fetch만 하는거니까 안심하고 실제 업데이트하고싶은 사람의 브랜치는 각 파트로 이동한 다음 checkout 브랜치 명령어로 받아올 수 있습니다. 
+
 ```
 # 1. KAI 프로젝트 루트로 이동
 cd ~/KAI_ws/src
@@ -52,3 +56,4 @@ git submodule foreach 'git fetch origin --prune'
 echo "모든 서브모듈의 원격 브랜치 정보를 최신 상태로 fetch 완료했습니다."
 echo "필요한 작업 브랜치는 각 서브모듈 디렉토리에서 직접 'git checkout <branch_name>' 하세요."
 ```
+
