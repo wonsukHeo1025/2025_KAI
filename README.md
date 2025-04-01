@@ -5,19 +5,17 @@
 - 판단팀 작업공간: https://github.com/TeamKAI-DL/Planning/tree/main
 - 제어팀 작업공간: https://github.com/TeamKAI-DL/Control/tree/main
 
-## 0. 작업공간 세팅
+# 0. 작업공간 세팅
 ```
-cd
-
 mkdir KAI_ws
 
-cd ~/KAI_ws
+cd KAI_ws
 
 git clone --recursive https://github.com/TeamKAI-DL/KAI.git src
 
 cd <파트>
 
-git checkout <이니셜>
+git switch <이니셜>
 ```
 작업시작
   
@@ -60,4 +58,12 @@ git pull origin main
 git submodule foreach 'git fetch origin --prune'
 
 ```
+
+# 인지 패키지 사용시 주의
+
+사용자 컴퓨터에 따라 패키지별 경로 설정이 되어야 합니다.
+
+대부분 config 파일이지만 소스코드 살펴보면 다른 경로에 의존하는것들이 있을 수 있음.
+
+yolo의 경우 .pt 파일은... 나중에 패키지 내부에 추가 예정...
 
