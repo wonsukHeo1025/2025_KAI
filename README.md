@@ -5,6 +5,21 @@
 - 판단팀 작업공간: https://github.com/TeamKAI-DL/Planning/tree/main
 - 제어팀 작업공간: https://github.com/TeamKAI-DL/Control/tree/main
 
+## 0. 작업공간 세팅
+```
+cd
+
+mkdir KAI_ws
+
+cd ~/KAI_ws
+
+git clone --recursive https://github.com/TeamKAI-DL/KAI.git src
+
+cd <파트>
+
+git checkout <이니셜>
+```
+작업시작
   
 ## 1. 파트별 분리
 a. 각 파트별 서브모듈로 분리하였습니다.
@@ -29,10 +44,9 @@ c. 나는 죽어도 패키지별로 버전관리를 해야겠다! -> 개인 워�
 e.g.) Perception 폴더의 kgm 브랜치로 들어가면 여러 패키지가 있는데 어떤 패키지를 작업하든 git add, commit, push는 kgm 브랜치의 Perception 폴더에서 **자동으로** 일어남. 
 
 
-# 4. 갱신 및 동기화
-a. **아래 코드블록 우상단 복사 버튼을 눌러 코드블록 전체를 복사한 후 터미널에 그대로 붙여넣고 실행하세요**
+## 4. 갱신 및 동기화
 
-b. fetch만 하는거니까 안심하고 실제 업데이트하고싶은 사람의 브랜치는 각 파트로 이동한 다음 checkout 브랜치 명령어로 받아올 수 있습니다. 
+a. fetch만 하는거니까 안심하고 실제 업데이트하고싶은 사람의 브랜치는 각 파트로 이동한 다음 checkout 브랜치 명령어로 받아올 수 있습니다. 
 
 ```
 # 1. KAI 프로젝트 루트로 이동
@@ -45,20 +59,5 @@ git pull origin main
 # --prune 옵션은 원격 저장소에서 삭제된 브랜치를 로컬 원격 추적 브랜치에서도 제거해줍니다.
 git submodule foreach 'git fetch origin --prune'
 
-# ---------------------------------------------------------------------------
-# 여기까지 실행하면, 모든 서브모듈의 모든 원격 브랜치 정보가 로컬에 업데이트됩니다.
-# 이제 필요한 브랜치로 체크아웃하는 것은 훨씬 빨라집니다.
-# (이 아래 부분은 여전히 수동으로 해야 하지만, fetch가 되어 있어 빠릅니다)
-#
-# 예시: Control은 jsb 브랜치, Perception은 kgm 브랜치 사용하기
-# cd Control
-# git checkout jsb
-# cd ../Perception
-# git checkout kgm
-# cd ..
-# ---------------------------------------------------------------------------
-
-echo "모든 서브모듈의 원격 브랜치 정보를 최신 상태로 fetch 완료했습니다."
-echo "필요한 작업 브랜치는 각 서브모듈 디렉토리에서 직접 'git checkout <branch_name>' 하세요."
 ```
 
