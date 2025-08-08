@@ -57,10 +57,28 @@
     - **Trajectory Generation**: 공간적 경로와 시간적 속도 프로파일을 통합한 최종 궤적 출력
 - GPS 상태와 무관하게 차량의 직접 제어는 항상 Local Planner가 담당하며, GPS 신호 품질 저하 시 공분산 기반 가중치(`gps_health_weight`)를 0과 1 사이에서 부드럽게 변화시켜 자연스러운 모드 전환을 구현함.
 
+## 제공 파이프라인 (3가지 선택)
+
+- **Pipeline A**: GPS 기반 분류 + Python 경로 생성
+    - `gps_global_planner` → `reference_path_classifier` → `cones_no_color`
+    - 안정성 최우선, 30-40Hz 처리 속도
+- **Pipeline B**: C++ 통합 고성능 파이프라인  
+    - `cone_labeling_yb` (4개 C++ 노드: classifier → connector → interpolator → speed_planning)
+    - 40-50Hz 처리 속도, 메모리 효율적
+- **Pipeline C**: Potential Field 기반
+    - `cone_labeling_k` (단일 통합 Python 노드)
+    - 실험적 접근, 10Hz 처리 속도
+
 ## Global Path Planning
 
 - **역할**: 출발지부터 목적지까지의 전체 Reference Line 생성 및 관리
-- **구현**:
+- **구현 노드** (`gps_global_planner` 패키지):
+    - `gps_to_local_cartesian`: GPS(NavSatFix) → 로컬 XY 좌표 변환, 구면 지구 근사 사용
+    - `local_cartesian_path_publisher`: CSV 경로를 0.2m 간격으로 재샘플링 → `/resampled_path` 발행
+    - `vehicle_tf_broadcaster`: reference → base_link → {gps_antenna, os_sensor} TF 트리 관리
+    - `status_colored_path_publisher`: GPS 정확도 기반 경로 시각화 (cov_threshold=0.0002)
+    - `global_yaw_estimator_node`: 궤적 기반 방향 추정, EMA 필터(α=0.2) 적용
+- **데이터 흐름**:
     - 트랙 수동 주행 → RTK-GPS 경로 저장 → CSV 파일로 보관
     - 저장된 경로를 Frenet Frame의 기준선으로 활용
     - `/global_path_marker` 토픽으로 전체 경로 시각화 (LINE_STRIP 마커)
@@ -87,45 +105,66 @@
 ## Local Path Planning
 
 - **역할**: 실시간 콘 정보를 기반으로 주행 가능한 경로 생성
+- **콘 분류** (`reference_path_classifier`):
+    - KD-Tree(nanoflann) + OpenMP 병렬화로 O(log N) 최근접점 검색
+    - Frenet 좌표 변환으로 좌/우 판별, N_MAX=4.0m 이내 콘만 유효
+    - 입력: `/sorted_cones_time` → 출력: `/left_cone_marker`, `/right_cone_marker`
 - **구현 방식**:
     
-    ### 1. Delaunay 기반 경로 생성 (Primary)
+    ### 1. Delaunay 기반 경로 생성 (Primary - `cones_no_color`)
+    - **처리 노드**:
+        - `cone_safe_zone`: 콘 안전 반경 생성 → `/drivable_corridor` (TRIANGLE_LIST)
+        - `reference_path_planning`: Delaunay + B-Spline → `/local_planned_path` (Path)
     - **데이터 흐름**:
         ```
-        콘 감지 → 좌/우 분류 → Delaunay 삼각화 → 내부 엣지 추출 
-        → 중점 계산 → B-Spline 보간 → 등간격 샘플링 → Local Path
+        좌/우 분류된 콘 → scipy.spatial.Delaunay 삼각화 → 좌-우 연결 엣지 필터링(≤6m)
+        → 중점 추출 → 최근접 이웃으로 정렬 → B-Spline(k=3) 보간 
+        → arc_step=0.5m 재샘플링 → base_link 프레임 변환 → Local Path
         ```
     - **주요 파라미터**:
         - `max_lane_width`: 6.0m (좌우 콘 간 최대 허용 거리)
         - `arc_step`: 0.5m (경로 샘플링 간격)
-        - `default_radius`: 1.0m (콘 안전 반경)
+        - `default_radius`: 1.2m (콘 안전 반경)
     
-    ### 2. Potential Field 기반 경로 생성 (Alternative)
-    - **원리**: 목표점의 인력과 장애물(콘)의 척력을 벡터 합산
-    - **특징**: 계산이 단순하고 실시간성이 우수하나 로컬 미니마 문제 존재
-    - **AEB 통합**: 긴급 상황 감지 시 즉시 정지 명령 생성
+    ### 2. C++ 통합 경로 생성 (`cone_labeling_yb`)
+    - **처리 노드 체인**:
+        - `cone_classifier`: BFS 클러스터링(eps=4m) → 좌/우 시드 기반 분류
+        - `cone_delaunay_connector`: OpenCV Subdiv2D → 8m 이하 좌-우 엣지만 추출
+        - `midpoint_bspline_interpolator`: de Boor 알고리즘으로 3차 B-spline 보간
+    - **특징**: 전체 C++ 구현으로 40-50Hz 고속 처리
+    
+    ### 3. Potential Field 기반 경로 생성 (`cone_labeling_k`)
+    - **그리드 생성**: X[-15,15], Y[-8,15], 해상도 0.1m
+    - **필드 계산**: 각 콘에 가우시안 척력장(AMP=1.5, σ=0.9) 생성
+    - **경로 추출**: 8방향 탐색으로 Trough(골) 검출 → B-Spline 보간
+    - **AEB 시스템**: 전방 영역 빨간 콘 7개 초과 시 `/estop` 발행
 
-    ### 3. 경로 최적화 (Post-processing)
+    ### 4. 경로 최적화 (`line_optimizer`)
     - **QP (Quadratic Programming) 정식화**:
-        $$\text{minimize} \quad \sum_{i=1}^{N-1} \|p_{i+1} - 2p_i + p_{i-1}\|^2$$
+        $$\text{minimize} \quad \sum_{i=1}^{N-1} \|p_{i+1} - 2p_i + p_{i-1}\|^2 + 1000 \times \text{cone\_penalty}$$
         
         subject to:
-        - $p_i \in \mathcal{C}_{corridor} \quad \forall i$ (주행 코리도어 내부 제약)
-        - $\|p_i - c_j\| \geq r_{safe} + \epsilon \quad \forall i,j$ (콘 안전 거리)
-        - $\|p_{i+1} - p_i\| \leq d_{max}$ (경로 연속성)
-    - **구현**: cvxpy 라이브러리 활용, 실시간 처리를 위한 warm-start 적용
+        - $\alpha_{min}[i] \leq \alpha[i] \leq \alpha_{max}[i]$ (코리도어 경계)
+        - path[i] = centerline[i] + α[i] × normal[i]
+    - **구현**: cvxpy + OSQP 솔버, 단발성 실행(실시간 아님)
 
 ## Speed Planning
 
 - **역할**: 생성된 경로의 기하학적 특성을 분석하여 안전한 속도 프로파일 생성
-- **곡률 기반 속도 계산**:
-    $$v_{max} = \sqrt{\frac{a_{lateral,max}}{\kappa}}$$
-    - $a_{lateral,max}$: 3.0 m/s² (최대 횡방향 가속도)
-    - $\kappa$: 경로의 국소 곡률
-- **제약 조건 적용**:
+- **구현 노드** (`cone_labeling_yb/speed_planning`):
+    - 입력: `/local_planned_path` (Path)
+    - 출력: `/desired_speed_profile` (Float32MultiArray), `/speed_markers` (시각화)
+- **속도 계획 알고리즘**:
+    1. **곡률 계산**: 3점 외접원 방법으로 국소 곡률 추출
+    2. **속도 제한**: $$v_{max} = \sqrt{\frac{a_{lateral,max}}{\kappa}}$$
+        - $a_{lateral,max}$: 3.0 m/s² (최대 횡방향 가속도)
+    3. **전진 패스**: $v[i+1] \leq \sqrt{v[i]^2 + 2 \cdot a_{long\_max} \cdot \Delta s}$
+    4. **후진 패스**: $v[i] \leq \sqrt{v[i+1]^2 + 2 \cdot a_{brake\_max} \cdot \Delta s}$
+    5. **스무딩**: 3점 가중 이동평균 [0.25, 0.5, 0.25]
+- **제약 조건**:
     - 종방향 가속도: ±3.0 m/s² (a_long_max)
     - 제동 가속도: -3.5 m/s² (a_brake_max)
-    - Forward/Backward Pass를 통한 가감속 제약 만족
+    - 변화 감지 임계값: diff_eps=0.05
 - **상태별 속도 조정**:
     - `MAPPING`: 보수적 속도 (안전 마진 증가)
     - `ATTACK`: 공격적 속도 (한계 성능 추구)
@@ -143,7 +182,7 @@
     - `/desired_speed_profile`: Float32MultiArray (속도 배열)
     - `/final_waypoints`: MarkerArray (시각화용 웨이포인트)
 
-## MPC 기반 통합 Motion Planning (Advanced)
+## MPC 기반 통합 Motion Planning (TBD)
 
 - **목적**: 예측 제어를 통한 최적 경로 및 속도 동시 계획
 - **비용 함수 설계**:
@@ -196,41 +235,66 @@
 
 ## Low Level Control
 
-- 역할: 상위 제어기의 목표 조향각/속도 명령을 실제 액추에이터 구동 신호로 변환.
-- 시스템 구성:
-    1. **Arduino VCU (Vehicle Control Unit)**
-        - 하드웨어 레벨 안전 제어: ESTOP, ASMS(Auto/Manual 스위치), 기어 상태 모니터링
-        - 센서 입력 처리: 스로틀 페달(0-5V), Hall 센서 기반 속도 측정
-        - 시리얼 통신: 100Hz 주기로 RPM 및 상태 플래그 전송
+- **역할**: 상위 제어기의 목표 조향각/속도 명령을 실제 액추에이터 구동 신호로 변환
+- **시스템 구성**:
     
-    2. **ROS2 Control Stack**
-        - **Motor Control**: 
-            - `throttle_node`: Arduino 시리얼 데이터 파싱 → ThrottleData 토픽 발행
-            - `rpm_mux`: AUTO/MANUAL/ESTOP 모드 선택 → target_rpm 결정
-            - `can_speed_sender`: CAN 프로토콜로 모터 컨트롤러(MCU)와 통신, 50ms 주기 제어
-        - **Steering Control**:
-            - `steering_control_node`: 목표 조향각 → CAN 명령으로 조향 모터 제어
-            - `steering_feedback_node`: 엔코더 피드백 수신 → 현재 조향각 발행
+    ### 1. Arduino VCU (Vehicle Control Unit)
+    - **위치**: `firmware/ArduinoMEGA.ino`
+    - **포트**: `/dev/ttyACM1` (115200 bps)
+    - **시리얼 패킷**: `[0xAA] [RPM_HIGH] [RPM_LOW] [FLAGS]`
+        - RPM: 0-2000 범위, Big-endian
+        - FLAGS: bit2=Reverse, bit1=E-STOP, bit0=Manual
+    - **센서 처리**: 
+        - 스로틀 페달(0-5V), Hall 센서 속도 측정
+        - ESTOP, ASMS(Auto/Manual) 스위치 모니터링
+        - 100Hz 주기 데이터 전송
     
-    3. **CAN 통신 프로토콜**
-        - Motor Control: 핸드셰이크 후 위상전류 + RPM + 모드 전송 (ID: 0x0C01EFD0)
-        - Steering Control: Enable + Position 명령 (ID: 0x06000001), Heartbeat 피드백 (ID: 0x07000001)
-        - 통신 속도: 250kbps, Extended ID (EFF) 사용
-
-- 제어 흐름:
-    - 상위 제어기 → `/target_rpm_auto`, `/steering_command` 토픽 발행
-    - ROS2 노드들이 토픽 구독 → CAN 프레임 변환 → 액추에이터 구동
-    - 피드백: 엔코더, MCU 상태 → ROS2 토픽으로 상위 제어기에 전달
+    ### 2. ROS2 Motor Control (`motor_control_cpp`, `throttle_serial_py`)
+    - **노드 구성**:
+        - `speed_publisher`: 자율 목표 RPM 생성 → `/target_rpm_auto` (Int32)
+        - `throttle_node`: Arduino 패킷 파싱 → `/throttle_data` (ThrottleData)
+        - `rpm_mux`: 모드 선택 로직 (ESTOP→0, MANUAL→manual_rpm, AUTO→auto_rpm) → `/target_rpm` @ 100Hz
+        - `can_speed_sender`: MCU CAN 통신 (50ms 주기)
+    - **CAN 프로토콜** (Motor):
+        - 핸드셰이크: MCU(0x1801D0EF) ↔ ROS(0x0C01EFD0)
+        - 제어 프레임: 위상전류(±180A) + RPM + 모드(0x03) + life counter
+        - 피드백: MCU data[7:6]에서 RPM 추출
+    
+    ### 3. ROS2 Steering Control (`steering_control`)
+    - **노드 구성**:
+        - `steering_control_node`: `/steering_command` (Float32, degrees) → CAN 위치 제어
+        - `steering_feedback_node`: 엔코더 피드백 → `/encoder_angle` (Float32, degrees)
+    - **CAN 프로토콜** (Steering):
+        - Enable: ID 0x06000001, Data: `23 0D 20 01 00 00 00 00`
+        - Position: ID 0x06000001, Data: `23 02 20 01 [32bit_position]`
+        - 변환식: `x = -0.00125*y² + 3.635*y - 3.875`, `scaled = (x/360) * 10000`
+        - Heartbeat: ID 0x07000001
+    
+    ### 4. CAN 인터페이스
+    - **설정**: 250kbps, Extended ID (EFF)
+    - **제어 주기**: Motor 50ms, Steering 실시간
+    - **주요 이슈**: 
+        - ID 0x06000001 충돌 위험 (steering_control vs position_control)
+        - `/encoder_angle` 토픽 중복 발행 가능
 
 ## Safety Features
 
 - **다중 안전 장치**:
-    1. 하드웨어 ESTOP: 물리적 비상정지 버튼 → Arduino → 즉시 모터 정지
-    2. 소프트웨어 안전 로직: ROS2 노드에서 이상 감지 시 target_rpm = 0 설정
-    3. AUTO/MANUAL 전환: ASMS 스위치로 수동/자동 모드 실시간 전환
-    4. 통신 장애 대응: CAN 통신 두절 시 자동 정지 로직
+    1. **하드웨어 레벨**:
+        - ESTOP: 물리적 비상정지 버튼 → Arduino VCU → 즉시 모터 정지
+        - ASMS: AUTO/MANUAL 스위치로 수동/자동 모드 즉시 전환
+        - 브레이크 제어: Arduino 직접 제어로 하드웨어 레벨 안전 확보
+    2. **소프트웨어 레벨**:
+        - rpm_mux 노드: ESTOP 감지 시 target_rpm = 0 강제 설정
+        - AEB 시스템: cone_labeling_k에서 빨간 콘 7개 초과 시 `/estop` 발행
+        - 이상 감지: 센서 장애, 통신 두절 시 자동 안전 모드 전환
+    3. **통신 보호**:
+        - CAN 핸드셰이크: MCU와 50ms마다 상태 확인
+        - Life counter: 통신 두절 감지 및 자동 정지
+        - 시리얼 패킷 헤더(0xAA): 데이터 무결성 검증
     
-- **실시간 모니터링**: 
-    - 100Hz 주기로 차량 상태 모니터링
-    - 50ms 이내 제어 명령 응답
-    - 모든 안전 관련 신호는 하드웨어 우선순위
+- **실시간 모니터링 및 제약**: 
+    - Arduino → ROS2: 100Hz 주기 상태 전송
+    - ROS2 → MCU: 50ms 주기 제어 명령 (20Hz)
+    - 제어 지연: 50ms 이내 응답 보장
+    - 우선순위: 하드웨어 안전 신호 > 소프트웨어 제어 명령
