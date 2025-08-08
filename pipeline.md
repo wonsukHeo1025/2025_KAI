@@ -1,0 +1,236 @@
+# Perception
+
+## Detection
+
+- 객체 인식
+    - 카메라 → 이미지 토픽 → YOLO 바운딩박스
+    - 라이다 → 포인트 클라우드 토픽 → 클러스터링 → 콘의 x, y, z 좌표 → 중심좌표에서 콘의 바운딩큐브 역산
+    - 2D 사영, YOLO BB와 라이다 BB IoU 헝가리안 매칭 → 콘의 좌표와 색깔
+
+## Tracking
+
+- 객체 추적
+    - 콘의 좌표와 색깔 → UKF → 트랙 id를 부여한 콘 인스턴스
+    - 출력 데이터 강화: 최종 출력은 각 콘의 State와 공분산을 함께 포함. `[ID, x, y, z, vx, vy, vz, P]`와 같이 추정된 상대 속도와 불확실성(P)까지 포함하면, 후단 모듈의 예측 성능을 향상시킬 수 있음.
+    - 동적 노이즈 제거: 추정된 상대 속도(vx, vy, vz)는 정적인 콘의 경우 0에 가깝게 수렴해야 함. 이를 통해 움직이는 노이즈(사람 등)와 정적인 콘을 구분하고, 맵핑 대상에서 제외하여 강건성을 높일 수 있음.
+
+## Localization
+
+- 실시간 위치 추정 (Odometry)
+    - 차량의 2D 상태:
+        $$x^r_k = \begin{bmatrix} x^r(k) & y^r(k) & \theta^r(k) \end{bmatrix}^T$$
+    - 운동 모델:
+        $$x^r_k = f(x^r_{k-1}, u_k, \epsilon_u)$$
+    - 구현: 9축 IMU 토픽 + RTK-GPS 토픽 → EKF fusion → 느슨한 결합(Loosely-Coupled) 오도메트리 토픽 발행
+        - `nav_msgs/msg/Odometry`
+            
+- 칼만 필터 파라미터 튜닝
+    - 목표는 IMU의 부드러움과 절대 센서(GPS/LiDAR)의 정확성 사이에서 최적의 균형을 찾는 것.
+    - 필터 성능은 Q(프로세스 노이즈)와 R(측정 노이즈) 값에 의해 결정됨.
+        - P(상태의 불확실성): Q와 R값을 이용해 매 iteration마다 업데이트되는 현재 상태의 불확실성.
+        - Q (추정 장비와 모델의 불확실성): 차량 정지 상태에서 IMU 자이로 데이터의 분산 및 바이어스을 측정하여 설정.
+        - R (측정 장비와 모델의 불확실성): 등속 직선 주행 시 GPS 헤딩 데이터의 분산을 측정하여 설정.
+
+### Simultaneous Localization and Mapping (SLAM)
+
+- 역할: 오도메트리, 라이다 관측치를 이용해 차량의 위치를 정밀 보정하고, 콘의 전역 지도를 생성하여 주행 성능 극대화.
+- Lap 1: Mapping & Exploration
+    1. `Localization`의 오도메트리 토픽을 초기 추정치로 사용.
+    2. 인식된 콘(Landmark)과 오도메트리 정보를 Factor Graph에 누적하여 맵 빌드.
+    3. 오탐지/노이즈 처리: 관측 지속성 기반 필터링 적용. 최소 N회 이상 동일 위치에서 관측된 콘만 유효한 랜드마크로 인정하여 맵에 추가.
+- Lap 2: Localization & Attack
+    1. 출발점 재인식 시 루프 클로저 발생 → 그래프 최적화 수행.
+    2. 오차가 보정된 '정밀 글로벌 콘 맵' 최종 생성.
+    3. SLAM을 'Localization-only' 모드로 전환. 생성된 맵과 실시간 콘을 매칭하여 GPS보다 정확하고 안정적인 Pose 추정.
+
+---
+
+# Planning
+
+## 계층적 구조
+
+- GPS에 의존하는 단순한 Follower 모듈과 GPS 끊김 시 활성화되는 Local planner의 이분법적 접근은 모드 전환 시 급격한 제어값 불연속과 발산 위험을 초래함.
+- 따라서 다음과 같은 계층적 제어 구조가 필수적임: Global Planning → Behavior Planning → Local Planning → Trajectory Generation
+    - **Global Planning**: GPS 좌표 기반으로 전체 주행 경로를 한 번 생성하여 Reference Line 제공
+    - **Behavior Planning**: 현재 차량 상태와 Global Path를 비교하여 Local Goal을 동적으로 결정
+    - **Local Planning**: 인지 정보를 기반으로 장애물 회피와 목표 추종을 동시에 달성하는 실시간 경로 생성
+    - **Trajectory Generation**: 공간적 경로와 시간적 속도 프로파일을 통합한 최종 궤적 출력
+- GPS 상태와 무관하게 차량의 직접 제어는 항상 Local Planner가 담당하며, GPS 신호 품질 저하 시 공분산 기반 가중치(`gps_health_weight`)를 0과 1 사이에서 부드럽게 변화시켜 자연스러운 모드 전환을 구현함.
+
+## Global Path Planning
+
+- **역할**: 출발지부터 목적지까지의 전체 Reference Line 생성 및 관리
+- **구현**:
+    - 트랙 수동 주행 → RTK-GPS 경로 저장 → CSV 파일로 보관
+    - 저장된 경로를 Frenet Frame의 기준선으로 활용
+    - `/global_path_marker` 토픽으로 전체 경로 시각화 (LINE_STRIP 마커)
+- **사전 정보 활용**: 
+    - "차선 폭 5m, 좌/우 색상 고정" 등의 트랙 제약조건을 Factor로 활용
+    - 한쪽 콘이 보이지 않을 때 반대쪽 콘과 기준 경로를 이용해 가상 콘 생성
+    - Global Path를 SLAM의 Initial Guess로 제공하여 수렴 속도 향상
+
+## Behavior Planning
+
+- **역할**: 현재 상황을 기반으로 차량의 미션 수행 전략과 행동 모드를 결정하는 최상위 의사결정 모듈
+- **FSM (Finite State Machine) 구현**:
+    - **States 정의**:
+        - `MAPPING`: 첫 번째 랩에서 트랙 학습 및 맵 구축
+        - `ATTACK`: 두 번째 랩에서 최적 성능 주행
+        - `STOPPING`: 정지 구간 진입 시 감속 및 정지
+        - `MISSION_COMPLETE`: 미션 완료 후 대기
+    - **Transition Rules**:
+        - `MAPPING` → `ATTACK`: 루프 클로저 감지 또는 1랩 거리 달성 시
+        - `MAPPING`/`ATTACK` → `STOPPING`: 적색 콘 연속 감지 시
+        - `ATTACK` → `MISSION_COMPLETE`: 2랩 주행 완료 시
+        - Fallback 로직: 센서 실패 시 안전 모드로 자동 전환
+
+## Local Path Planning
+
+- **역할**: 실시간 콘 정보를 기반으로 주행 가능한 경로 생성
+- **구현 방식**:
+    
+    ### 1. Delaunay 기반 경로 생성 (Primary)
+    - **데이터 흐름**:
+        ```
+        콘 감지 → 좌/우 분류 → Delaunay 삼각화 → 내부 엣지 추출 
+        → 중점 계산 → B-Spline 보간 → 등간격 샘플링 → Local Path
+        ```
+    - **주요 파라미터**:
+        - `max_lane_width`: 6.0m (좌우 콘 간 최대 허용 거리)
+        - `arc_step`: 0.5m (경로 샘플링 간격)
+        - `default_radius`: 1.0m (콘 안전 반경)
+    
+    ### 2. Potential Field 기반 경로 생성 (Alternative)
+    - **원리**: 목표점의 인력과 장애물(콘)의 척력을 벡터 합산
+    - **특징**: 계산이 단순하고 실시간성이 우수하나 로컬 미니마 문제 존재
+    - **AEB 통합**: 긴급 상황 감지 시 즉시 정지 명령 생성
+
+    ### 3. 경로 최적화 (Post-processing)
+    - **QP (Quadratic Programming) 정식화**:
+        $$\text{minimize} \quad \sum_{i=1}^{N-1} \|p_{i+1} - 2p_i + p_{i-1}\|^2$$
+        
+        subject to:
+        - $p_i \in \mathcal{C}_{corridor} \quad \forall i$ (주행 코리도어 내부 제약)
+        - $\|p_i - c_j\| \geq r_{safe} + \epsilon \quad \forall i,j$ (콘 안전 거리)
+        - $\|p_{i+1} - p_i\| \leq d_{max}$ (경로 연속성)
+    - **구현**: cvxpy 라이브러리 활용, 실시간 처리를 위한 warm-start 적용
+
+## Speed Planning
+
+- **역할**: 생성된 경로의 기하학적 특성을 분석하여 안전한 속도 프로파일 생성
+- **곡률 기반 속도 계산**:
+    $$v_{max} = \sqrt{\frac{a_{lateral,max}}{\kappa}}$$
+    - $a_{lateral,max}$: 3.0 m/s² (최대 횡방향 가속도)
+    - $\kappa$: 경로의 국소 곡률
+- **제약 조건 적용**:
+    - 종방향 가속도: ±3.0 m/s² (a_long_max)
+    - 제동 가속도: -3.5 m/s² (a_brake_max)
+    - Forward/Backward Pass를 통한 가감속 제약 만족
+- **상태별 속도 조정**:
+    - `MAPPING`: 보수적 속도 (안전 마진 증가)
+    - `ATTACK`: 공격적 속도 (한계 성능 추구)
+    - `STOPPING`: 점진적 감속 프로파일
+
+## Trajectory Generation
+
+- **역할**: 공간적 경로(Path)와 시간적 속도 계획(Speed Profile)을 통합하여 시공간 궤적 생성
+- **Multi-stage 접근**:
+    1. **전역 제약 계산**: Global Path 기반 각 구간별 최대 허용 속도 사전 계산
+    2. **지역 속도 최적화**: Local Path의 실시간 특성을 반영한 속도 프로파일 생성
+    3. **시간 통합**: 각 웨이포인트에 시간 정보 할당 → `(x, y, θ, v, t)` 형태의 궤적
+- **출력 형식**:
+    - `/local_planned_path`: nav_msgs/Path (공간 경로)
+    - `/desired_speed_profile`: Float32MultiArray (속도 배열)
+    - `/final_waypoints`: MarkerArray (시각화용 웨이포인트)
+
+## MPC 기반 통합 Motion Planning (Advanced)
+
+- **목적**: 예측 제어를 통한 최적 경로 및 속도 동시 계획
+- **비용 함수 설계**:
+    $$J = \sum_{k=0}^{N-1} \left[ w_1 d_{lateral,k}^2 + w_2 d_{heading,k}^2 + w_3 \kappa_k^2 + w_4 (v_k - v_{ref,k})^2 + w_5 a_k^2 \right]$$
+    - $d_{lateral}$: 경로 이탈 거리
+    - $d_{heading}$: 방향 오차
+    - $\kappa$: 경로 곡률
+    - $v - v_{ref}$: 목표 속도 추종 오차
+    - $a$: 가속도 (연료 효율성)
+- **제약 조건**:
+    - 차량 동역학 모델 (Bicycle/Kinematic)
+    - 콘과의 최소 안전 거리
+    - 액추에이터 한계 (최대 조향각, 최대 가감속)
+- **실시간 처리**: 
+    - 예측 구간: 2-3초 (20-30 steps)
+    - 제어 주기: 50Hz
+    - Warm-start 및 조기 종료 전략
+
+---
+
+# Control
+
+## Vehicle Control Architecture
+
+- 역할: Planning 단계에서 생성된 목표 궤적을 실제 차량이 추종하도록 하는 통합 제어 시스템.
+- 구조: 계층적 제어 아키텍처 - High Level (경로 추종) → Mid Level (제어 명령 생성) → Low Level (액추에이터 구동)
+- 안전 시스템: 하드웨어(Arduino VCU) + 소프트웨어(ROS2) 이중화 비상정지 시스템으로 안전성 확보.
+
+## Lateral Control
+
+- 역할: 생성된 궤적(또는 경로)을 추종하기 위한 조향 제어 명령 생성.
+- 구현 옵션:
+    1. Pure Pursuit: Local Path, Current Speed → Pure Pursuit 알고리즘 → 목표 조향각(Ackermann Steering Angle) 계산.
+    2. MPC 기반 제어: 생성된 로컬 경로와 차량의 현재 위치를 차이로 하고 목표 조향각을 출력하는 MPC 적용 가능
+        - Cost 1, Lateral Error: 차량의 예측 위치와 Local Path의 거리 차이
+        - Cost 2, Heading Error: 차량의 예측 방향과 Local Path의 접선 방향의 차이
+        - Cost 3, Steering rate: 스티어링이 너무 급격하지 않도록 제어
+        - Local Path, 현재 차량 상태 → MPC 제어기 → 최적의 target steering angle
+
+## Longitudinal Control
+
+- 역할: 생성된 궤적상의 어느 점에 대한 목표 속력을 추종하기 위한 추진 제어 명령 생성.
+- 구현 옵션:
+    1. PID 제어: Trajectory generation 단계에서 생성된 속도 프로파일, 현재 target speed를 받아 PID 제어기를 통한 모터 스로틀 컨트롤
+    2. MPC 기반 제어: 생성된 Trajectory의 target speed와 현재 속도의 차이를 입력으로 하고 목표 throttle 값을 출력으로 하는 MPC 적용 가능.
+        - Cost 1, Speed Error: 차량의 예측 속도와 목표 속도의 차이
+        - Cost 2, Accel, Jerk Control: 급가속, 급감속 제어
+        - 타겟 속도 프로파일 → MPC 제어기 → 최적의 target throttle
+        - Target speed - throttle - motor - vehicle - actual speed 까지 이어지는 systemic model을 잘 구해야 함. low level control과 겹침.
+
+## Low Level Control
+
+- 역할: 상위 제어기의 목표 조향각/속도 명령을 실제 액추에이터 구동 신호로 변환.
+- 시스템 구성:
+    1. **Arduino VCU (Vehicle Control Unit)**
+        - 하드웨어 레벨 안전 제어: ESTOP, ASMS(Auto/Manual 스위치), 기어 상태 모니터링
+        - 센서 입력 처리: 스로틀 페달(0-5V), Hall 센서 기반 속도 측정
+        - 시리얼 통신: 100Hz 주기로 RPM 및 상태 플래그 전송
+    
+    2. **ROS2 Control Stack**
+        - **Motor Control**: 
+            - `throttle_node`: Arduino 시리얼 데이터 파싱 → ThrottleData 토픽 발행
+            - `rpm_mux`: AUTO/MANUAL/ESTOP 모드 선택 → target_rpm 결정
+            - `can_speed_sender`: CAN 프로토콜로 모터 컨트롤러(MCU)와 통신, 50ms 주기 제어
+        - **Steering Control**:
+            - `steering_control_node`: 목표 조향각 → CAN 명령으로 조향 모터 제어
+            - `steering_feedback_node`: 엔코더 피드백 수신 → 현재 조향각 발행
+    
+    3. **CAN 통신 프로토콜**
+        - Motor Control: 핸드셰이크 후 위상전류 + RPM + 모드 전송 (ID: 0x0C01EFD0)
+        - Steering Control: Enable + Position 명령 (ID: 0x06000001), Heartbeat 피드백 (ID: 0x07000001)
+        - 통신 속도: 250kbps, Extended ID (EFF) 사용
+
+- 제어 흐름:
+    - 상위 제어기 → `/target_rpm_auto`, `/steering_command` 토픽 발행
+    - ROS2 노드들이 토픽 구독 → CAN 프레임 변환 → 액추에이터 구동
+    - 피드백: 엔코더, MCU 상태 → ROS2 토픽으로 상위 제어기에 전달
+
+## Safety Features
+
+- **다중 안전 장치**:
+    1. 하드웨어 ESTOP: 물리적 비상정지 버튼 → Arduino → 즉시 모터 정지
+    2. 소프트웨어 안전 로직: ROS2 노드에서 이상 감지 시 target_rpm = 0 설정
+    3. AUTO/MANUAL 전환: ASMS 스위치로 수동/자동 모드 실시간 전환
+    4. 통신 장애 대응: CAN 통신 두절 시 자동 정지 로직
+    
+- **실시간 모니터링**: 
+    - 100Hz 주기로 차량 상태 모니터링
+    - 50ms 이내 제어 명령 응답
+    - 모든 안전 관련 신호는 하드웨어 우선순위
