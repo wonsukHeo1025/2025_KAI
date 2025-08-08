@@ -141,7 +141,7 @@
 
     ### 4. 경로 최적화 (`line_optimizer`)
     - **QP (Quadratic Programming) 정식화**:
-        $$\text{minimize} \quad \sum_{i=1}^{N-1} \|p_{i+1} - 2p_i + p_{i-1}\|^2 + 1000 \times \text{cone\_penalty}$$
+        $$\text{minimize} \quad \sum_{i=1}^{N-1} \|p_{i+1} - 2p_i + p_{i-1}\|^2 + 1000 \times (\text{cone penalty)}$$
         
         subject to:
         - $\alpha_{min}[i] \leq \alpha[i] \leq \alpha_{max}[i]$ (코리도어 경계)
