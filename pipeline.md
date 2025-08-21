@@ -1,11 +1,27 @@
 # Perception
 
+## ⚠️ Migration in Progress
+- **토픽 마이그레이션**: `/sorted_cones_time` → `/cone/` 체계로 변경 중
+- **메시지 타입 통일**: ModifiedFloat32MultiArray → TrackedConeArray
+- **Control 브리지**: 구현 가이드 제공 (TOPIC_MIGRATION_GUIDE.md)
+- **상세 내용**: TOPIC_MIGRATION_GUIDE.md 참조
+
+### 현재 Perception 토픽 체계
+```
+/cone/fused         [TrackedConeArray] - 융합된 콘 데이터
+/cone/fused/ukf     [TrackedConeArray] - UKF 추적된 융합 콘
+/cone/lidar         [TrackedConeArray] - LiDAR 콘 데이터  
+/cone/lidar/ukf     [TrackedConeArray] - UKF 추적된 LiDAR 콘
+/odometry/filtered  [Odometry]         - EKF 융합 오도메트리
+```
+
 ## Detection
 
 - 객체 인식
     - 카메라 → 이미지 토픽 → YOLO 바운딩박스
     - 라이다 → 포인트 클라우드 토픽 → 클러스터링 → 콘의 x, y, z 좌표 → 중심좌표에서 콘의 바운딩큐브 역산
     - 2D 사영, YOLO BB와 라이다 BB IoU 헝가리안 매칭 → 콘의 좌표와 색깔
+    - **주의**: calico와 prism 패키지가 중복으로 sensor fusion 구현 중 (하나만 선택 권장)
 
 ## Tracking
 
@@ -31,7 +47,7 @@
         - Q (추정 장비와 모델의 불확실성): 차량 정지 상태에서 IMU 자이로 데이터의 분산 및 바이어스을 측정하여 설정.
         - R (측정 장비와 모델의 불확실성): 등속 직선 주행 시 GPS 헤딩 데이터의 분산을 측정하여 설정.
 
-### Simultaneous Localization and Mapping (SLAM)
+### Simultaneous Localization and Mapping (SLAM) - (Not Implemented)
 
 - 역할: 오도메트리, 라이다 관측치를 이용해 차량의 위치를 정밀 보정하고, 콘의 전역 지도를 생성하여 주행 성능 극대화.
 - Lap 1: Mapping & Exploration
@@ -62,11 +78,11 @@
 - **Pipeline A**: GPS 기반 분류 + Python 경로 생성
     - `gps_global_planner` → `reference_path_classifier` → `cones_no_color`
     - 안정성 최우선, 30-40Hz 처리 속도
-- **Pipeline B**: C++ 통합 고성능 파이프라인  
+- **Pipeline B**: C++ 4-노드 체인 파이프라인  
     - `cone_labeling_yb` (4개 C++ 노드: classifier → connector → interpolator → speed_planning)
     - 40-50Hz 처리 속도, 메모리 효율적
 - **Pipeline C**: Potential Field 기반
-    - `cone_labeling_k` (단일 통합 Python 노드)
+    - `cone_labeling_k` (실행 파일: `potential_field`)
     - 실험적 접근, 10Hz 처리 속도
 
 ## Global Path Planning
@@ -87,7 +103,7 @@
     - 한쪽 콘이 보이지 않을 때 반대쪽 콘과 기준 경로를 이용해 가상 콘 생성
     - Global Path를 SLAM의 Initial Guess로 제공하여 수렴 속도 향상
 
-## Behavior Planning
+## Behavior Planning - (Partially Implemented)
 
 - **역할**: 현재 상황을 기반으로 차량의 미션 수행 전략과 행동 모드를 결정하는 최상위 의사결정 모듈
 - **FSM (Finite State Machine) 구현**:
@@ -108,7 +124,7 @@
 - **콘 분류** (`reference_path_classifier`):
     - KD-Tree(nanoflann) + OpenMP 병렬화로 O(log N) 최근접점 검색
     - Frenet 좌표 변환으로 좌/우 판별, N_MAX=4.0m 이내 콘만 유효
-    - 입력: `/sorted_cones_time` → 출력: `/left_cone_marker`, `/right_cone_marker`
+    - 입력: `/cone/lidar` (마이그레이션 중, 기존: `/sorted_cones_time`) → 출력: `/left_cone_marker`, `/right_cone_marker`
 - **구현 방식**:
     
     ### 1. Delaunay 기반 경로 생성 (Primary - `cones_no_color`)
@@ -182,7 +198,7 @@
     - `/desired_speed_profile`: Float32MultiArray (속도 배열)
     - `/final_waypoints`: MarkerArray (시각화용 웨이포인트)
 
-## MPC 기반 통합 Motion Planning (TBD)
+## MPC 기반 통합 Motion Planning (Not Implemented)
 
 - **목적**: 예측 제어를 통한 최적 경로 및 속도 동시 계획
 - **비용 함수 설계**:
@@ -233,7 +249,12 @@
         - 타겟 속도 프로파일 → MPC 제어기 → 최적의 target throttle
         - Target speed - throttle - motor - vehicle - actual speed 까지 이어지는 systemic model을 잘 구해야 함. low level control과 겹침.
 
-## 🔴 Planning-Control Interface Gap (구현 필요)
+## 🔴 Planning-Control Interface Gap (구현 가이드 제공)
+
+### ⚠️ 구현 상태
+- **상세 구현 가이드**: TOPIC_MIGRATION_GUIDE.md 참조
+- **브리지 노드 코드**: 완전한 구현 코드 제공됨
+- **패키지 구조**: planning_control_bridge 패키지 템플릿 제공
 
 ### 현재 인터페이스 불일치 상황
 
@@ -246,7 +267,7 @@
 
 ### 필요한 브릿지 노드 명세
 
-#### 1. speed_profile_to_rpm_bridge (미구현)
+#### 1. speed_profile_to_rpm_bridge (구현 코드 제공됨 - TOPIC_MIGRATION_GUIDE.md)
 ```python
 class SpeedProfileToRPMBridge:
     """속도 프로파일을 단일 RPM 명령으로 변환"""
@@ -254,7 +275,7 @@ class SpeedProfileToRPMBridge:
     # 입력
     - /local_planned_path (Path) - 경로 좌표
     - /desired_speed_profile (Float32MultiArray) - 각 경로점 속도
-    - /current_pose (PoseStamped) - 현재 차량 위치 (Localization에서)
+    - /odometry/filtered (Odometry) - 현재 차량 위치 (Perception에서 제공)
     
     # 출력
     - /target_rpm_auto (Int32) - 목표 RPM
@@ -271,15 +292,15 @@ class SpeedProfileToRPMBridge:
     4. 제한: 0 ≤ RPM ≤ 2000
 ```
 
-#### 2. pure_pursuit_controller (미구현)
+#### 2. pure_pursuit_controller (구현 코드 제공됨 - TOPIC_MIGRATION_GUIDE.md)
 ```python
 class PurePursuitController:
     """경로를 조향 명령으로 변환"""
     
     # 입력
     - /local_planned_path (Path) - 목표 경로
-    - /current_pose (PoseStamped) - 현재 위치
-    - /current_speed (Int32) - 현재 속도 (RPM)
+    - /odometry/filtered (Odometry) - 현재 위치와 속도
+    - /current_speed (Int32) - 현재 속도 (RPM, 옵션)
     
     # 출력
     - /steering_command (Float32) - 목표 조향각 (degrees)
@@ -296,7 +317,7 @@ class PurePursuitController:
        where α = 목표점까지의 상대 각도
 ```
 
-#### 3. estop_integrator (미구현)
+#### 3. estop_integrator (구현 필요)
 ```python
 class EstopIntegrator:
     """Planning과 Control의 ESTOP 통합"""
@@ -389,14 +410,13 @@ if __name__ == '__main__':
 - [ ] **전체 파이프라인 테스트**
 - [ ] **파라미터 튜닝**
 
-### 필요한 Localization 토픽 (확인 필요)
-- `/current_pose` (PoseStamped) - 현재 차량 위치/방향
-- 또는 `/odometry` (Odometry) - 위치+속도 정보
+### 사용 가능한 Localization 토픽
+- `/odometry/filtered` (Odometry) - EKF 융합된 위치+속도 정보 (Perception 제공)
 - TF: `map` → `base_link` 변환
 
-### 실제 구현 템플릿 (내일 사용)
+### 실제 구현 템플릿
 
-#### speed_profile_to_rpm_bridge.py (전체 코드)
+#### speed_profile_to_rpm_bridge.py (전체 코드 - TOPIC_MIGRATION_GUIDE.md에 제공됨)
 ```python
 #!/usr/bin/env python3
 import rclpy
@@ -429,8 +449,8 @@ class SpeedProfileToRPMBridge(Node):
                                 self.path_callback, 10)
         self.create_subscription(Float32MultiArray, '/desired_speed_profile', 
                                 self.speed_callback, 10)
-        self.create_subscription(PoseStamped, '/current_pose', 
-                                self.pose_callback, 10)
+        self.create_subscription(Odometry, '/odometry/filtered', 
+                                self.odometry_callback, 10)
         
         # 발행자
         self.rpm_pub = self.create_publisher(Int32, '/target_rpm_auto', 10)
@@ -446,8 +466,11 @@ class SpeedProfileToRPMBridge(Node):
     def speed_callback(self, msg):
         self.speed_profile = msg.data
     
-    def pose_callback(self, msg):
-        self.current_pose = msg
+    def odometry_callback(self, msg):
+        # Extract pose from odometry
+        self.current_pose = PoseStamped()
+        self.current_pose.pose = msg.pose.pose
+        self.current_pose.header = msg.header
     
     def find_closest_point(self):
         """현재 위치에서 가장 가까운 경로점 인덱스 찾기"""
@@ -576,7 +599,7 @@ ros2 run planning_control_bridge speed_profile_to_rpm_bridge.py
 - **시스템 구성**:
     
     ### 1. Arduino VCU (Vehicle Control Unit)
-    - **위치**: `firmware/ArduinoMEGA.ino`
+    - **위치**: `firmware/ArduinoMEGA/ArduinoMEGA.ino`
     - **포트**: `/dev/ttyACM1` (115200 bps)
     - **시리얼 패킷**: `[0xAA] [RPM_HIGH] [RPM_LOW] [FLAGS]`
         - RPM: 0-2000 범위, Big-endian
@@ -635,3 +658,14 @@ ros2 run planning_control_bridge speed_profile_to_rpm_bridge.py
     - ROS2 → MCU: 50ms 주기 제어 명령 (20Hz)
     - 제어 지연: 50ms 이내 응답 보장
     - 우선순위: 하드웨어 안전 신호 > 소프트웨어 제어 명령
+
+---
+
+## 📚 See Also
+- **TOPIC_MIGRATION_GUIDE.md** - 토픽 마이그레이션 및 Control 브리지 구현 가이드
+
+---
+
+**작성일**: 2025-08-21  
+**수정일**: 2025-08-21 (토픽 마이그레이션 및 구현 상태 업데이트)  
+**작성자**: KAI Team / Claude Assistant
