@@ -11,6 +11,17 @@
 
 ---
 
+## ✅ 결정 사항 (좌표계·TF 발행 원칙)
+
+- 표준 프레임: `map`(세계), `odom`(오도메트리), `base_link`(차량 기준, 후륜축 중심)
+- 단일 소유권 원칙: TF 발행은 Perception에서 단일 책임으로 관리, Planning은 TF를 발행하지 않음
+- 발행 위치(현재 단계)
+  - map → odom: 정적 항등 변환. Perception EKF 런치에서 `static_transform_publisher`로 발행(SLAM 도입 전까지)
+  - odom → base_link: 동적 변환. EKF(GPS+IMU fusion) 단독 발행
+  - base_link → 센서들(LiDAR, GPS, IMU, Camera 등): 정적 변환. 가능하면 URDF + `robot_state_publisher`로 관리. URDF 부재 시 EKF 런치 내 정적으로 일괄 발행
+- 이행 전략: Planning이 요구하는 `reference`는 단기 호환을 위해 `map ↔ reference` 항등변환을 추가하고, 중기에 Planning 전 노드의 프레임명을 파라미터화 후 `map/odom/base_link`로 통일
+- 금지: `reference → base_link` 등 Planning 측 동적 TF 발행 금지(중복·충돌 방지)
+
 ## 🔍 현재 TF 구조 분석
 
 ### 1. Perception 파트 (ROS 컨벤션 준수)
@@ -29,12 +40,14 @@ map (고정 세계 좌표계)
 
 | 노드/파일 | TF 발행 | 출처 |
 |-----------|----------|------|
-| **ekf_fusion_nocheon.launch.py** | `map → odom` (정적, identity) | `/Perception/INS/gps_imu_fusion/launch/ekf_fusion_nocheon.launch.py:110-117` |
+| **ekf_fusion_nocheon.launch.py** | `map → odom` (정적, identity, SLAM 전 임시) | `/Perception/INS/gps_imu_fusion/launch/ekf_fusion_nocheon.launch.py:110-117` |
 | **EKF 노드** | `odom → base_link` (동적, EKF 출력) | EKF 융합 결과 기반 |
 | **ekf_fusion_nocheon.launch.py** | `base_link → os_sensor` (정적) | `/Perception/INS/gps_imu_fusion/launch/ekf_fusion_nocheon.launch.py:121-134` |
 | **ekf_fusion_nocheon.launch.py** | `base_link → gps` (정적) | `/Perception/INS/gps_imu_fusion/launch/ekf_fusion_nocheon.launch.py:138-151` |
 | **ekf_fusion_nocheon.launch.py** | `base_link → imu_link` (정적) | `/Perception/INS/gps_imu_fusion/launch/ekf_fusion_nocheon.launch.py:155-168` |
 | **dead_reckoning_node.py** | `map → base_link_*` (다양한 버전) | `/Perception/INS/dead_reckoning/dead_reckoning/dead_reckoning_node.py:605-646` |
+
+> 권장: 센서 정적 변환은 차량 URDF에 정의하고 `robot_state_publisher`로 발행. 런치의 중복 정적 TF는 제거.
 
 ### 2. Planning 파트 (ROS 컨벤션 위반)
 
@@ -42,7 +55,7 @@ map (고정 세계 좌표계)
 ```
 reference (고정 세계 좌표계 - map과 동일 역할)
 └── base_link (차량 중심)
-    ├── gps_antenna (GPS 안테나)
+    ├── gps (GPS 안테나)   # 명칭 정규화
     └── os_sensor (Ouster LiDAR)
 ```
 
@@ -50,8 +63,8 @@ reference (고정 세계 좌표계 - map과 동일 역할)
 
 | 노드/파일 | TF 작업 | 출처 |
 |-----------|----------|------|
-| **vehicle_tf_broadcaster.cpp** | `reference → base_link` 발행 (20Hz) | `/Planning/gps_global_planner/src/vehicle_tf_broadcaster.cpp:94-125` |
-| **vehicle_tf_broadcaster.cpp** | `base_link → {gps_antenna, os_sensor}` 발행 | `/Planning/gps_global_planner/src/vehicle_tf_broadcaster.cpp:128-159` |
+| **vehicle_tf_broadcaster.cpp** | `reference → base_link` 발행 (20Hz, 제거 예정) | `/Planning/gps_global_planner/src/vehicle_tf_broadcaster.cpp:94-125` |
+| **vehicle_tf_broadcaster.cpp** | `base_link → {gps, os_sensor}` 발행 | `/Planning/gps_global_planner/src/vehicle_tf_broadcaster.cpp:128-159` | (명칭 정규화 예정)
 | **classify_cones_by_side.cpp** | `reference ← os_sensor` 조회 | `/Planning/reference_path_classifier/src/classify_cones_by_side.cpp:98` |
 | **cone_roi_publisher.py** | `reference → os_sensor` 조회 | `/Planning/gps_global_planner/scripts/cone_roi_publisher.py:140-141` |
 | **reference_path_planning.py** | `reference ← base_link` 조회 | `/Planning/cones_no_color/scripts/reference_path_planning.py:78-81` |
@@ -100,6 +113,12 @@ map (고정 세계 좌표계)
 - **odom**: 연속적이지만 드리프트 있는 오도메트리 좌표계
 - **base_link**: 차량 기준 좌표계 (후륜축 중심)
 
+### 소유권 매트릭스
+- map → odom: Perception(현재 정적 항등, 추후 Localization/SLAM이 소유)
+- odom → base_link: Perception(EKF) 단독 발행
+- base_link → 센서들: URDF + `robot_state_publisher`(권장) 또는 Perception 런치의 정적 TF
+- Planning: TF 발행 없음, TF 조회만 수행
+
 ---
 
 ## 📋 마이그레이션 계획
@@ -112,40 +131,20 @@ map (고정 세계 좌표계)
 ros2 run tf2_ros static_transform_publisher 0 0 0 0 0 0 map reference
 ```
 
-#### 1.2 Launch 파일 수정
-`/Planning/gps_global_planner/launch/gps_global_planner_launch.py`에 추가:
-```python
-Node(
-    package='tf2_ros',
-    executable='static_transform_publisher',
-    name='reference_to_map_tf',
-    arguments=['0', '0', '0', '0', '0', '0', 'map', 'reference']
-)
-```
+#### 1.2 Launch 파일 수정 지침
+- Planning 런치에는 TF 발행을 추가하지 않음(단일책임 원칙). 호환 레이어(`map↔reference` 항등)는 Perception 측에서 관리하거나 공용 bringup에서만 제공
 
 ### Phase 2: Planning 코드 수정 (중기)
 
-#### 2.1 vehicle_tf_broadcaster.cpp 수정
+#### 2.1 Planning의 TF 발행 제거/비활성화
 
-**현재 코드** (`/Planning/gps_global_planner/src/vehicle_tf_broadcaster.cpp`):
-```cpp
-// Line 111-112
-t.header.frame_id = "reference";
-t.child_frame_id = "base_link";
-```
-
-**수정 후**:
-```cpp
-// Line 111-112
-t.header.frame_id = "odom";  // reference → odom 변경
-t.child_frame_id = "base_link";
-```
-
-**중요**: 이 수정은 EKF의 `odom → base_link` 발행을 비활성화한 후 수행해야 합니다.
+- `gps_global_planner`의 `vehicle_tf_broadcaster`에서 TF 발행 로직 제거 또는 런치에서 노드 자체 제거
+- 디버깅 필요 시에도 `publish_tf:=false`를 기본값으로 두고 런치에서는 비활성화
+- 동적 TF는 EKF가 단독 발행하며, Planning은 조회만 수행
 
 #### 2.2 파라미터화를 통한 점진적 마이그레이션
 
-**vehicle_tf_broadcaster.cpp 개선**:
+**vehicle_tf_broadcaster.cpp 개선(발행 기능 유지 시 진단용에 한함)**:
 ```cpp
 // 파라미터 추가
 this->declare_parameter<std::string>("parent_frame", "odom");  // 기본값 odom
@@ -161,7 +160,7 @@ t.child_frame_id = child_frame;
 
 #### 2.3 프레임 참조 수정
 
-모든 "reference" 프레임 참조를 "map"으로 변경:
+모든 노드 프레임명을 파라미터화(`global_frame`, `odom_frame`, `base_link_frame`)하고 기본값을 `map/odom/base_link`로 통일. 기존 하드코딩된 "reference"는 "map"으로 변경(Planning의 글로벌 기준은 반드시 `map`):
 
 | 파일 | 라인 | 변경 사항 |
 |------|------|-----------|
@@ -172,11 +171,13 @@ t.child_frame_id = child_frame;
 | `status_colored_path_publisher.cpp` | 114 | `"reference"` → `"map"` |
 | `local_cartesian_path_publisher.cpp` | 152 | `"reference"` → `"map"` |
 
+> 권장 파라미터 키: `global_frame: map`, `odom_frame: odom`, `base_link_frame: base_link`
+
 ### Phase 3: TF 발행 통합 (장기)
 
 #### 3.1 중복 제거
-- Planning의 `vehicle_tf_broadcaster`를 제거하거나 수정
-- Perception의 EKF 노드가 모든 TF 발행 담당
+- Planning의 `vehicle_tf_broadcaster` 삭제(또는 TF 비활성화 유지)
+- Perception(EKF/Localization)이 모든 TF 발행 담당
 
 #### 3.2 새로운 TF 관리 노드 생성 (선택사항)
 ```python
@@ -279,10 +280,10 @@ ros2 topic echo /tf --once
 ```
 
 ### 3. 검증 항목
-- [ ] map → odom → base_link 체인 완성
-- [ ] reference 프레임 사용 노드들이 정상 작동
-- [ ] 중복 TF 발행 없음
-- [ ] 모든 센서 프레임 접근 가능
+- [ ] map → odom → base_link 단일 체인 확인(중복 간선 없음)
+- [ ] reference 사용 노드가 호환 레이어에서 정상 동작(단기)
+- [ ] Planning 측 TF 발행 완전 제거(중기)
+- [ ] 모든 센서 프레임 접근 가능(URDF 또는 정적 TF)
 
 ---
 
@@ -318,8 +319,8 @@ ros2 topic echo /tf --once
 - [ ] 기본 동작 검증
 
 ### Week 5-6: Phase 2 구현  
-- [ ] Planning 코드 파라미터화
-- [ ] 점진적 프레임 이름 변경
+- [ ] Planning 코드 파라미터화 및 프레임명 통일
+- [ ] Planning 측 TF 발행 제거
 - [ ] 통합 테스트
 
 ### Week 7-8: Phase 3 구현
@@ -339,6 +340,10 @@ ros2 topic echo /tf --once
 - Perception TF 설정: `/Perception/INS/gps_imu_fusion/launch/ekf_fusion_nocheon.launch.py`
 - Planning TF 발행: `/Planning/gps_global_planner/src/vehicle_tf_broadcaster.cpp`
 - TF 사용 노드들: 위 표 참조
+
+### 추가 권고
+- 차량 URDF를 도입하여 센서 정적 TF를 일원화하고 `robot_state_publisher` 사용
+- `robot_localization` 사용 시 EKF는 `publish_tf: true`로 `odom → base_link`만 발행, `map → odom`은 Localization 또는 임시 정적 TF가 담당
 
 ---
 
