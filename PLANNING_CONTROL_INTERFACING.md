@@ -1,37 +1,35 @@
 ## 🔴 Planning-Control Interface Gap (상세 구현 가이드)
 
-### ⚠️ 구현 상태 요약
-- **상세 구현 가이드**: TOPIC_MIGRATION_GUIDE.md 참조
-- **브리지 노드 코드**: 완전한 구현 코드 제공됨
+### ⚠️ 구현 상태 요약 (2025-08-23 업데이트)
+- **Pure Pursuit 노드**: ✅ 구현 완료 및 수정됨 (`pure_pursuit_yb` 패키지)
+- **브리지 노드 코드**: 부분 구현 필요 (속도 변환 브리지 미구현)
 - **패키지 구조**: planning_control_bridge 패키지 템플릿 제공
 - **작업 우선순위**: Phase별 구현 순서 정의됨
 
-### 📊 현재 인터페이스 불일치 상황 (2025-08-23 분석)
+### 📊 현재 인터페이스 상태 (2025-08-23 업데이트)
 
 | 기능 | Planning 출력 | Control 입력 | 갭 분석 | 코드 위치 |
 |------|--------------|-------------|---------|-----------| 
-| **속도 제어** | `/desired_speed_profile`<br>(Float32MultiArray, m/s 배열) | `/target_rpm_auto`<br>(Int32, 단일 RPM) | ❌ 연결 안됨<br>배열→단일값 변환 필요<br>m/s→RPM 변환 필요 | 출력: `cone_labeling_yb/src/speed_planning.cpp:40-41`<br>입력: `throttle_serial_py/rpm_mux.py:21` |
-| **조향 제어** | `/local_planned_path`<br>(Path, 경로 좌표) | `/steering_command`<br>(Float32, degrees) | ❌ 연결 안됨<br>Pure Pursuit 필요 | 출력: `cone_labeling_yb/src/midpoint_bspline_interpolator.cpp:28`<br>`cones_no_color/scripts/reference_path_planning.py:48`<br>입력: `steering_control/src/steering_control_node.cpp:19-23` |
+| **속도 제어** | `/desired_speed_profile`<br>(Float32MultiArray, m/s 배열)<br>`/speed` (Float32, m/s) | `/target_rpm_auto`<br>(Int32, 단일 RPM) | ⚠️ 부분 연결<br>Pure Pursuit이 `/speed` 발행<br>m/s→RPM 변환 브리지 필요 | 출력: `pure_pursuit_yb/src/pure_pursuit.cpp:62`<br>`cone_labeling_yb/src/speed_planning.cpp:40-41`<br>입력: `throttle_serial_py/rpm_mux.py:21` |
+| **조향 제어** | `/local_planned_path`<br>(Path, 경로 좌표) | `/steering_command`<br>(Float32, degrees) | ✅ 연결됨<br>Pure Pursuit 구현 완료 | 출력: `pure_pursuit_yb/src/pure_pursuit.cpp:61`<br>`cone_labeling_yb/src/midpoint_bspline_interpolator.cpp:28`<br>입력: `steering_control/src/steering_control_node.cpp:19-23` |
 | **긴급정지** | `/estop` (UInt8, 0/1)<br>`/stop_node` (Int32, 0/1) | `throttle_data.estop`<br>(하드웨어 신호) | ⚠️ 부분 연결<br>통합 로직 필요 | 출력: `cone_labeling_k/potential_field.py:82`<br>`cone_labeling_yb/src/cone_classifier.cpp:62`<br>입력: `throttle_serial_py/rpm_mux.py:19` |
 | **속도 피드백** | m/s 기대 | `/current_speed`<br>(Int32, RPM) | ❌ 단위 불일치<br>RPM→m/s 변환 필요 | 출력: `motor_control_cpp/src/can_speed_receiver.cpp` |
 
 ### 🔧 필요한 브릿지 노드 상세 명세
 
-#### 1. speed_profile_to_rpm_bridge (최우선 구현)
+#### 1. speed_to_rpm_bridge (최우선 구현) 
 ```python
-class SpeedProfileToRPMBridge:
-    """속도 프로파일을 단일 RPM 명령으로 변환
+class SpeedToRPMBridge:
+    """Pure Pursuit의 속도 출력을 RPM으로 변환
     
     작업 파일 위치:
     - 생성 위치: Control/planning_control_bridge/scripts/
-    - 연동 대상 (입력): Planning/cone_labeling_yb/src/speed_planning.cpp
+    - 연동 대상 (입력): Planning/pure_pursuit_yb/src/pure_pursuit.cpp
     - 연동 대상 (출력): Control/throttle_serial_py/rpm_mux.py
     """
     
     # 입력 토픽
-    - /local_planned_path (Path) - 경로 좌표
-    - /desired_speed_profile (Float32MultiArray) - 각 경로점 속도
-    - /odometry/filtered (Odometry) - 현재 차량 위치
+    - /speed (Float32) - Pure Pursuit에서 출력하는 m/s 속도
     
     # 출력 토픽
     - /target_rpm_auto (Int32) - 목표 RPM
@@ -41,45 +39,45 @@ class SpeedProfileToRPMBridge:
     gear_ratio = 4.60     # 기어비
     rpm = (speed_mps * 60) / (2 * π * wheel_radius) * gear_ratio
     
-    # 핵심 로직
-    1. 현재 차량 위치에서 가장 가까운 경로점 찾기
-    2. Look-ahead 거리(2.0m + 0.1*v)만큼 앞선 점의 속도 선택
-    3. m/s → RPM 변환 (0 ≤ RPM ≤ 2000 제한)
-    4. 20Hz 주기로 발행
+    # 핵심 로직 (단순 변환)
+    1. /speed 토픽 수신
+    2. m/s → RPM 변환 (0 ≤ RPM ≤ 2000 제한)
+    3. /target_rpm_auto 토픽 발행
 ```
 
-#### 2. pure_pursuit_controller (두 번째 우선순위)
-```python
-class PurePursuitController:
-    """경로를 조향 명령으로 변환
+#### 2. ✅ pure_pursuit_controller (구현 완료)
+```cpp
+// 이미 구현됨: Planning/pure_pursuit_yb/src/pure_pursuit.cpp
+class PurePursuit {
+    """경로를 조향 명령으로 변환 - C++로 구현 완료
     
-    작업 파일 위치:
-    - 생성 위치: Control/planning_control_bridge/scripts/
-    - 연동 대상 (입력): Planning/cones_no_color/scripts/reference_path_planning.py
-                       Planning/cone_labeling_yb/src/midpoint_bspline_interpolator.cpp
-    - 연동 대상 (출력): Control/steering_control/src/steering_control_node.cpp
+    구현 위치:
+    - 위치: Planning/pure_pursuit_yb/src/pure_pursuit.cpp
+    - 패키지: pure_pursuit
+    - 실행: ros2 launch pure_pursuit pure_pursuit.launch.py
     """
     
     # 입력 토픽
     - /local_planned_path (Path) - 목표 경로
-    - /odometry/filtered (Odometry) - 현재 위치와 속도
-    - /current_speed (Int32) - 현재 속도 (RPM, 옵션)
+    - /desired_speed_profile (Float32MultiArray) - 속도 프로파일
+    - TF: base_link ← → path frame
     
     # 출력 토픽
     - /steering_command (Float32) - 목표 조향각 (degrees)
+    - /speed (Float32) - 목표 속도 (m/s)
+    - /lookahead_point_marker (Marker) - 시각화용
     
-    # 파라미터 (튜닝 필요)
-    - look_ahead_base: 2.0  # 기본 전방주시 거리 (m)
-    - look_ahead_gain: 0.1  # 속도 비례 계수
-    - wheelbase: 2.8  # 축거 (m)
-    - max_steering_angle: 30.0  # 최대 조향각 (degrees)
+    # 파라미터 (config/pure_pursuit_params.yaml)
+    - wheelbase: 1.3  # 축거 (m) - 수정됨
+    - lookahead_distance: 4.5  # 전방주시 거리 (m)
+    - control_frequency: 30  # 제어 주파수 (Hz)
     
-    # 핵심 알고리즘
-    1. Look-ahead 거리 계산: L = look_ahead_base + look_ahead_gain * v
-    2. 목표점 선택: 경로상 L 거리의 점
-    3. 조향각 계산: δ = atan2(2 * wheelbase * sin(α), L)
-       where α = 목표점까지의 상대 각도
-    4. 제한: -max_steering_angle ≤ δ ≤ max_steering_angle
+    # 핵심 알고리즘 (구현 완료)
+    1. TF를 사용한 경로 좌표 변환
+    2. Look-ahead 거리 기반 목표점 선택
+    3. Pure Pursuit 조향각 계산
+    4. 현재 위치 기준 속도 선택 (closest_idx)
+}
 ```
 
 #### 3. estop_integrator (세 번째 우선순위)
@@ -138,7 +136,15 @@ class SpeedFeedbackConverter:
 
 ### 📋 구현 우선순위 및 단계별 체크리스트
 
-#### 🟥 Phase 1: 최소 동작 구현 (Day 1 - 내일 오전)
+#### ✅ Phase 0: Pure Pursuit 구현 (완료 - 2025-08-23)
+- [x] **pure_pursuit 노드 구현 및 수정**
+  - 위치: `Planning/pure_pursuit_yb/src/pure_pursuit.cpp`
+  - 토픽명 수정: `/steering_angle` → `/steering_command`
+  - wheelbase 수정: 2.6m → 1.3m
+  - 속도 선택: 현재 위치 기준 (closest_idx)
+  - 에러 처리: target point 없을 때 0 명령 발행
+
+#### 🟥 Phase 1: 속도 변환 브리지 구현 (최우선)
 - [ ] **planning_control_bridge 패키지 생성**
   ```bash
   cd ~/ROS2_Workspace/KAI_ws/src/Control
@@ -146,30 +152,23 @@ class SpeedFeedbackConverter:
   mkdir -p planning_control_bridge/launch
   ```
 
-- [ ] **speed_profile_to_rpm_bridge.py 구현**
+- [ ] **speed_to_rpm_bridge.py 구현**
   - 위치: `Control/planning_control_bridge/scripts/`
-  - 테스트: `/desired_speed_profile` 토픽 수신 확인
-  - 테스트: `/target_rpm_auto` 토픽 발행 확인
-  - 검증: RPM 값이 0-2000 범위 내인지 확인
+  - 입력: `/speed` (Float32, m/s) - Pure Pursuit 출력
+  - 출력: `/target_rpm_auto` (Int32, RPM)
+  - 변환 공식: `rpm = (speed_mps * 60) / (2 * π * 0.235) * 4.60`
   - **연동 테스트 순서**:
-    1. `cone_labeling_yb` 노드 실행 (speed_planning 활성화)
+    1. `pure_pursuit` 노드 실행
     2. bridge 노드 실행
     3. `rpm_mux` 노드가 `/target_rpm_auto` 수신 확인
     4. `/target_rpm` 최종 출력 확인
 
-- [ ] **수동 조향 모드 유지**
-  - `/steering_command`에 0.0 발행하거나
-  - Arduino ASMS 스위치를 Manual 모드로 설정
-
-#### 🟨 Phase 2: 조향 제어 구현 (Day 1 - 내일 오후)
-- [ ] **pure_pursuit_controller.py 구현**
-  - 위치: `Control/planning_control_bridge/scripts/`
-  - Look-ahead 거리 동적 조정 로직
-  - 차량 파라미터: wheelbase=1.3m
-  - **시뮬레이션 테스트**:
-    1. 고정 경로로 테스트 (직선 → 곡선)
-    2. 조향각 출력 범위 확인 (-30° ~ +30°)
-    3. Look-ahead 거리 변화 로깅
+#### 🟨 Phase 2: 통합 테스트 (Day 1 - 오후)
+- [ ] **전체 파이프라인 테스트**
+  - Planning 노드들 실행 (인지 → 판단)
+  - `pure_pursuit` 실행
+  - `speed_to_rpm_bridge` 실행
+  - Control 노드들 확인
 
 - [ ] **조향 CAN 통신 확인**
   - `steering_control_node` 동작 확인
@@ -326,5 +325,5 @@ ros2 run planning_control_bridge speed_profile_to_rpm_bridge.py --ros-args --log
 ---
 
 **작성일**: 2025-08-21  
-**수정일**: 2025-08-23 (코드 위치 분석 및 구현 순서 구체화)  
+**수정일**: 2025-08-23 (Pure Pursuit 구현 완료 및 현재 상태 반영)  
 **작성자**: KAI Team / Claude Assistant
